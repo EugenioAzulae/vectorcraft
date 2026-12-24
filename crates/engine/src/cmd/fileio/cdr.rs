@@ -1,18 +1,17 @@
 //! `.cdr` drawings of versions 1 to 27 (`.cdr`, and `.cdt` templates): the pages, layers,
-//! guidelines, groups, curves, rectangles, ellipses, arcs and polygons with uniform fills and
-//! outlines, bitmaps, artistic text as point type and paragraph text as area type, their hidden
-//! and locked states, fill rules and uniform transparency that
-//! `craft-cdr` reads, mapped to editable VectorCraft art. Pages become
+//! guidelines, groups, curves, rectangles, ellipses, arcs and polygons with uniform and fountain
+//! fills and outlines, bitmaps, and point and area text that `craft-cdr` reads, mapped to editable
+//! VectorCraft art with hidden and locked states, fill rules and uniform transparency. Pages become
 //! artboards side by side; layers of the same name on different pages become one layer where the
-//! pages stack them in the same order. What the
-//! reader leaves out is listed in the warnings, one line for each kind ([`note`]). `.cmx` exchange
+//! pages stack them in the same order. What the reader leaves out is listed in the warnings, one
+//! line for each kind ([`note`]). `.cmx` exchange
 //! files with 32-bit coordinates are mapped the same way, with their own warnings ([`cmx_note`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_cdr::model::{self as cd, LayerKind};
-use craft_cdr::{Limits, Warning};
+use craft_cdr::{FountainOptions, Limits, Warning};
 use kurbo::{Affine, Rect};
 use vectorcraft_doc::{Artboard, ColorMode, Document, Guide, LayerColor, Node, NodeKind};
 
@@ -20,15 +19,16 @@ use super::load::err;
 use crate::Result;
 
 mod bitmaps;
+mod fountain;
 mod shapes;
 mod text;
 
 const UNSUPPORTED_OBJECTS: &str = concat!(
-    "CDR blends, contours, brush strokes, text of versions before 7 or after 15 and other objects VectorCraft doesn't read ",
-    "yet were left out, or text formatting it doesn't read yet (text on a path, shifted or turned characters, indents, ",
-    "decorations and multibyte characters) was not kept"
+    "CDR blends, contours, brush strokes and other unsupported objects were left out, or some CDR text formatting ",
+    "(text on a path, shifted or turned characters, indents, decorations and multibyte characters) was not kept"
 );
-const UNSUPPORTED_FILLS: &str = "CDR fountain, pattern, texture and PostScript fills were left out";
+const UNSUPPORTED_FILLS: &str = "Unsupported CDR fountain, pattern, texture or PostScript fills were left out";
+const FOUNTAIN_APPROXIMATED: &str = "Some CDR fountain fill placements or midpoints were approximated";
 const UNKNOWN_COLORS: &str = "colors in CDR color models VectorCraft doesn't read were opened as black";
 const SPOT_LOOKS: &str = "CDR library colors that the drawing stores only by number were opened as black spot colors";
 const ARROWHEADS: &str = "CDR outline arrowheads were left out";
@@ -36,10 +36,8 @@ const ENVELOPES: &str = "CDR envelopes were not applied, and the shapes under th
 const LENSES: &str = "CDR lenses and object transparency were not applied, and the objects they are on show opaque";
 const TOO_DEEP: &str = "parts of the drawing nested too deeply, or past the import limits, were left out";
 const DAMAGED: &str = "damaged parts of the drawing were left out";
-/// Shown with [`UNSUPPORTED_OBJECTS`] or [`TOO_DEEP`]: `craft-cdr` opens a PowerClip frame whose
-/// contents were all left out as a plain shape. Its warnings name neither the kinds of objects
-/// left out nor the frames that lost their contents, so this line is shown whenever objects were
-/// left out. Once `craft-cdr` reports which frames lost their contents, show it only for those.
+/// `craft-cdr` opens a PowerClip frame whose contents were all left out as a plain shape.
+/// Also shown alongside [`UNSUPPORTED_OBJECTS`] when object support is incomplete.
 const EMPTY_FRAMES: &str = "CDR PowerClip frames whose contents were left out opened empty, as plain shapes";
 /// The first version, in hundreds, whose PowerClip frames `craft-cdr` reads: earlier versions
 /// store their objects' styles inline, and the reader opens none of them as frames.
@@ -116,7 +114,7 @@ pub(super) fn is_cdr(bytes: &[u8]) -> bool {
 }
 
 pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let d = craft_cdr::read(bytes, Limits::default()).map_err(|e| match e {
+    let d = craft_cdr::read_with_fountains(bytes, Limits::default(), FountainOptions::default()).map_err(|e| match e {
         craft_cdr::Error::Version(v) => {
             let version = v / 100;
             err(format!("CDR {version} drawings can't be opened: VectorCraft reads versions 1 to 27"))
@@ -124,10 +122,15 @@ pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
     let (doc, mut warnings, frames_emptied) = build(&d, note, PAGES_CUT, BITMAPS_CUT);
-    // Objects the reader or the mapping left out, a container left clipping nothing because the
-    // mapping could not place its text or place or store its bitmaps, or content past the reader's limits.
-    let left_out = warnings.iter().any(|w| w == UNSUPPORTED_OBJECTS) || frames_emptied || d.warnings.contains(&Warning::TooDeep);
-    if d.version >= FRAMES_FROM && left_out {
+    let text = d.left_out.text;
+    // The older formats already report their unsupported contents as a group.
+    if d.version >= 1600 && text > 0 {
+        let version = d.version / 100;
+        let why = if version >= 18 { "live text in this CDR version is not supported" } else { "some text records could not be read" };
+        warnings.insert(0, format!("CDR {version}: text objects left out: {text} ({why})"));
+    }
+    let other_unsupported = warnings.iter().any(|w| w == UNSUPPORTED_OBJECTS) && (d.version < 1600 || (text > 0 && d.left_out.objects() > text));
+    if d.version >= FRAMES_FROM && (other_unsupported || frames_emptied || d.left_out.emptied_clips != 0) {
         warnings.push(EMPTY_FRAMES.to_string());
     }
     Ok((doc, warnings))
@@ -168,6 +171,9 @@ fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str, bi
     }
     if b.text_repaired {
         warnings.push(TEXT_REPAIRED.to_string());
+    }
+    if b.fountain_approximated {
+        warnings.push(FOUNTAIN_APPROXIMATED.to_string());
     }
     doc.limit_depth_noting(&mut warnings);
     (doc, warnings, b.frames_emptied)
@@ -452,8 +458,12 @@ fn copy_cost(objects: &[cd::Object]) -> usize {
         match o {
             cd::Object::Group { objects: kids, .. } => stack.extend(kids),
             cd::Object::Shape(s) => n = n.saturating_add(shape_cost(s)),
-            // A bitmap takes one image object; its copies share one stored image.
-            cd::Object::Image(_) => {}
+            // A bitmap's copies share their pixels, but each clip needs its own path and group.
+            cd::Object::Image(i) => {
+                if let Some(path) = &i.clip {
+                    n = n.saturating_add(2).saturating_add(segments_cost(path));
+                }
+            }
             cd::Object::Text(t) => n = n.saturating_add(text_cost(t)),
             cd::Object::Clip { container, objects } => {
                 // A container whose outline is behind its fill is built twice, as that outline
@@ -472,9 +482,9 @@ fn copy_cost(objects: &[cd::Object]) -> usize {
 }
 
 /// What one copy of shape `s` takes past the object itself: its path's subpaths and segments and
-/// its outline's dashes.
+/// its outline's dashes and its editable gradient's stops.
 fn shape_cost(s: &cd::Shape) -> usize {
-    path_cost(s).saturating_add(s.outline.as_ref().map_or(0, |o| o.dashes.len()))
+    path_cost(s).saturating_add(s.outline.as_ref().map_or(0, |o| o.dashes.len())).saturating_add(s.fountain.as_ref().map_or(0, |f| f.stops.len()))
 }
 
 /// What one copy of text `t` takes past the object itself: each paragraph with the line break
@@ -493,9 +503,13 @@ fn text_cost(t: &cd::Text) -> usize {
 /// The subpaths and segments of shape `s`'s path.
 fn path_cost(s: &cd::Shape) -> usize {
     match &s.geometry {
-        cd::Geometry::Path(p) => p.subpaths.iter().fold(0usize, |n, sp| n.saturating_add(1 + sp.segments.len())),
+        cd::Geometry::Path(p) => segments_cost(p),
         _ => 0,
     }
+}
+
+fn segments_cost(path: &cd::Path) -> usize {
+    path.subpaths.iter().fold(0usize, |n, sp| n.saturating_add(1 + sp.segments.len()))
 }
 
 /// A document layer being made from the drawing's layers of one name: its art bottom to top, each
