@@ -1,8 +1,8 @@
 //! `.cdr` drawings of versions 1 to 27 (`.cdr`, and `.cdt` templates): the pages, layers,
 //! guidelines, groups, curves, rectangles, ellipses, arcs and polygons with uniform and fountain
-//! fills, two-color pattern, bitmap and texture fills and outlines, bitmaps, and point and area
-//! text that `craft-cdr` reads, mapped to editable VectorCraft art with hidden and locked states,
-//! fill rules and uniform transparency. Pages become
+//! fills, two-color pattern, bitmap and texture fills and outlines, bitmaps, artistic text as
+//! point type and paragraph text as area type, their hidden and locked states, fill rules and
+//! uniform transparency that `craft-cdr` reads, mapped to editable VectorCraft art. Pages become
 //! artboards side by side; layers of the same name on different pages become one layer where the
 //! pages stack them in the same order. What the reader leaves out is listed in the warnings, one
 //! line for each kind ([`note`]). `.cmx` exchange
@@ -26,8 +26,9 @@ mod text;
 mod tiles;
 
 const UNSUPPORTED_OBJECTS: &str = concat!(
-    "CDR blends, drop shadows, extrusions and other objects VectorCraft doesn't read yet were left out, or some CDR text formatting ",
-    "(text on a path, shifted or turned characters, indents, decorations and multibyte characters) was not kept"
+    "CDR blends, drop shadows, extrusions, text of versions before 7 or after 15 and other objects VectorCraft doesn't ",
+    "read yet were left out, or text formatting it doesn't read yet (text on a path, shifted or turned characters, indents, ",
+    "decorations and multibyte characters) was not kept"
 );
 const UNSUPPORTED_FILLS: &str = concat!(
     "CDR fountain, vector pattern and PostScript fills were left out, and so were two-color pattern, bitmap and texture fills on ",
@@ -129,14 +130,9 @@ pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
     let (doc, mut warnings, frames_emptied) = build(&d, note, PAGES_CUT, BITMAPS_CUT);
-    let text = d.left_out.text;
-    // The older formats already report their unsupported contents as a group.
-    if d.version >= 1600 && text > 0 {
-        let version = d.version / 100;
-        let why = if version >= 18 { "live text in this CDR version is not supported" } else { "some text records could not be read" };
-        warnings.insert(0, format!("CDR {version}: text objects left out: {text} ({why})"));
-    }
-    let other_unsupported = warnings.iter().any(|w| w == UNSUPPORTED_OBJECTS) && (d.version < 1600 || (text > 0 && d.left_out.objects() > text));
+    // Objects the reader or the mapping left out, a container left clipping nothing because the
+    // mapping could not place its text or place or store its bitmaps, or an emptied clip past the limits.
+    let other_unsupported = warnings.iter().any(|w| w == UNSUPPORTED_OBJECTS);
     if d.version >= FRAMES_FROM && (other_unsupported || frames_emptied || d.left_out.emptied_clips != 0) {
         warnings.push(EMPTY_FRAMES.to_string());
     }

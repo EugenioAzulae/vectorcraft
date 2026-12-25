@@ -887,42 +887,6 @@ fn containers_whose_contents_were_left_out_are_named_in_the_warnings() {
     assert!(warnings.iter().any(|w| w.contains(frames)), "{warnings:?}");
 }
 
-#[test]
-fn a_newer_cdr_names_the_text_objects_it_cannot_read() {
-    let v = V(1800);
-    let rect = synth::object(v, 1, &[(30, v.rect(60.0, 30.0, 0.0))], None);
-    let artistic = synth::object(v, 4, &[], None);
-    let paragraph = synth::object(v, 6, &[synth::frame_arg(v, 80.0, 40.0)], None);
-    let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![rect, artistic, paragraph])]);
-    let file = synth::file_of(v.0, vec![page]);
-    let mut s = Session::new();
-    let r = open_bytes(&mut s, "drawing.cdr", &file, None).unwrap();
-    let warnings = r["warnings"].as_array().unwrap();
-    assert_eq!(warnings.first().and_then(|w| w.as_str()), Some("CDR 18: text objects left out: 2 (live text in this CDR version is not supported)"));
-    assert!(!warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("PowerClip"))), "{warnings:?}");
-    assert_eq!(paths(&s.doc().unwrap().doc).len(), 1);
-}
-
-#[test]
-fn x7_text_remains_editable_and_names_its_missing_font() {
-    let v = V(1700);
-    let family = "Example CDR Icons Not Installed";
-    let style =
-        format!(r#"{{"character":{{"latin":{{"font":"{family}","size":"63500"}},"fill":{{"type":"1","primaryColor":"CMYK,USER,0,0,0,100,100"}}}}}}"#);
-    let text = synth::tagged_text_object(v, true, &[&style], &[(0, b'A' as u16), (0, 0xf042)], None);
-    let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![text])]);
-    let file = synth::file_of(v.0, vec![page]);
-    let mut s = Session::new();
-    let result = open_bytes(&mut s, "drawing.cdr", &file, None).unwrap();
-    assert!(!result["warnings"].to_string().contains("left out"), "{result}");
-    let nodes = paths(&s.doc().unwrap().doc);
-    let [node] = nodes.as_slice() else { panic!("{nodes:?}") };
-    let NodeKind::Text(text) = &node.kind else { panic!("{:?}", node.kind) };
-    assert_eq!(text.plain_text(), "A\u{f042}");
-    assert_eq!(text.runs[0].style.font_family, family);
-    assert!(s.execute("text.missingFonts", &json!({})).unwrap().to_string().contains(family));
-}
-
 /// Artistic text of a version 8 or 13 drawing opens as point type and paragraph text as area type
 /// in its frame, in the font, size and color its style gives, and the warnings do not say that
 /// text was left out.
