@@ -1,5 +1,6 @@
 //! A drawing's objects as VectorCraft art: paths, live rectangles and ellipses, groups, solid and
-//! gradient fills, strokes, and the spot colors they and the text use as swatches.
+//! gradient fills, strokes, and the spot colors they and the text use as swatches. Fills of tiles
+//! are made in [`super::tiles`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, 
 use super::fountain;
 use vectorcraft_doc::appearance::{Appearance, AppearanceItem, Dash, FillLayer, LineCap, LineJoin, StrokeLayer};
 use vectorcraft_doc::geom::{FillRule, PathData};
+use vectorcraft_doc::swatches::FreeSwatchNames;
 use vectorcraft_doc::{Document, Guide, Knockout, LiveShape, Node, NodeKind};
 
 /// The most nested groups mapped; the reader holds nesting well below it.
@@ -48,6 +50,20 @@ pub(super) struct Builder {
     spot_index: HashMap<String, usize>,
     /// The bitmaps already stored in the document.
     pub(super) bitmaps: super::bitmaps::Stored,
+    /// The addresses of the bitmaps stored in any colors.
+    pub(super) bitmaps_seen: HashSet<usize>,
+    /// How many pixels of 1-bit bitmaps may still be stored again in other colors
+    /// ([`super::bitmaps::MAX_RECOLORED_PIXELS`] at the start).
+    pub(super) recolored_left: u64,
+    /// The pattern swatches already made for fills of tiles.
+    pub(super) patterns: super::tiles::Made,
+    /// How many rectangles the tiles of two-color pictures may still take
+    /// ([`super::tiles::MAX_ALL_CELLS`] at the start).
+    pub(super) cells_left: usize,
+    /// The CMYK or spot colors of a two-color pattern became the RGB pixels of an image.
+    pub(super) pattern_inks_lost: bool,
+    /// The names the document's swatches and the drawing's spot colors leave free.
+    pub(super) names: FreeSwatchNames,
     /// How many bitmaps were left out because they lay past the document's range or could not be
     /// stored.
     pub(super) bitmaps_left_out: usize,
@@ -69,8 +85,10 @@ pub(super) struct Builder {
 
 impl Builder {
     pub(super) fn new() -> Self {
+        let doc = Document::new(1.0, 1.0);
         Builder {
-            doc: Document::new(1.0, 1.0),
+            names: doc.free_swatch_names(),
+            doc,
             notes: Vec::new(),
             pages_cut: false,
             copies_left: super::MAX_MASTER_COPIES,
@@ -83,6 +101,11 @@ impl Builder {
             spots: Vec::new(),
             spot_index: HashMap::new(),
             bitmaps: HashMap::new(),
+            bitmaps_seen: HashSet::new(),
+            recolored_left: super::bitmaps::MAX_RECOLORED_PIXELS,
+            patterns: HashMap::new(),
+            cells_left: super::tiles::MAX_ALL_CELLS,
+            pattern_inks_lost: false,
             bitmaps_left_out: 0,
             text_left_out: 0,
             frames_emptied: false,
@@ -120,11 +143,14 @@ impl Builder {
         }
     }
 
-    fn learn_shape_spots(&mut self, shape: &cd::Shape, seen: &mut HashSet<*const cd::FountainFill>) {
-        for color in shape.fill.iter().chain(shape.outline.iter().map(|outline| &outline.color)) {
-            self.learn_spot(color);
+    /// Notes the spot colors of the fill, the outline, the two-color pattern, and the stops of
+    /// the fountain fill once, of `s`.
+    fn learn_shape_spots(&mut self, s: &cd::Shape, seen: &mut HashSet<*const cd::FountainFill>) {
+        let pattern = s.tiles.iter().filter_map(|t| t.mono.as_ref()).flat_map(|m| m.foreground.iter().chain(&m.background));
+        for c in s.fill.iter().chain(s.outline.iter().map(|o| &o.color)).chain(pattern) {
+            self.learn_spot(c);
         }
-        if let Some(fill) = shape.fountain.as_ref().filter(|fill| seen.insert(Arc::as_ptr(fill))) {
+        if let Some(fill) = s.fountain.as_ref().filter(|fill| seen.insert(Arc::as_ptr(fill))) {
             for stop in &fill.stops {
                 self.learn_spot(&stop.color);
             }
@@ -187,7 +213,7 @@ impl Builder {
                     // two in a group of their own.
                     let behind = container.outline.as_ref().is_some_and(|o| o.behind_fill);
                     let (outline, clip) = if behind {
-                        let outline = self.shape(&cd::Shape { fill: None, fountain: None, ..(**container).clone() }, to_doc, false);
+                        let outline = self.shape(&cd::Shape { fill: None, fountain: None, tiles: None, ..(**container).clone() }, to_doc, false);
                         (outline, self.shape(&cd::Shape { outline: None, ..(**container).clone() }, to_doc, true))
                     } else {
                         (None, self.shape(container, to_doc, true))
@@ -263,6 +289,11 @@ impl Builder {
         };
         if let Some(paint) = fill {
             items.push(AppearanceItem::Fill(FillLayer::new(paint)));
+        }
+        // A shape filled with tiles has no uniform fill.
+        if let Some(t) = &s.tiles {
+            let paint = self.tile_fill(t, to_doc, path.control_bounds().unwrap_or_default());
+            items.extend(paint.map(|p| AppearanceItem::Fill(FillLayer::new(p))));
         }
         if let Some(o) = s.outline.as_ref().filter(|o| !o.behind_fill) {
             items.push(AppearanceItem::Stroke(self.stroke(o, &s.matrix)));
@@ -437,6 +468,7 @@ impl Builder {
             let pattern: Vec<f64> = o.dashes.iter().map(|d| d * width).collect();
             l.dash = Some(Dash { pattern, offset: 0.0, align_corners: false });
         }
+        l.keep_in_range();
         l
     }
 
@@ -475,6 +507,7 @@ impl Builder {
         for (s, _) in self.spots.iter_mut().zip(&clashes).filter(|(_, c)| **c) {
             s.0 = free.take(&s.0);
         }
+        self.names = free;
     }
 
     /// The spot colors the drawing used, as global spot swatches; a swatch of the same name the
